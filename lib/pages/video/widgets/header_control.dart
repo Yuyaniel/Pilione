@@ -7,14 +7,17 @@ import 'package:PiliPlus/common/widgets/button/icon_button.dart';
 import 'package:PiliPlus/common/widgets/custom_icon.dart';
 import 'package:PiliPlus/common/widgets/dialog/report.dart';
 import 'package:PiliPlus/common/widgets/dialog/simple_dialog_option.dart';
+import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
 import 'package:PiliPlus/common/widgets/marquee.dart';
 import 'package:PiliPlus/common/widgets/player_bar.dart';
 import 'package:PiliPlus/http/danmaku.dart';
 import 'package:PiliPlus/http/danmaku_block.dart';
 import 'package:PiliPlus/http/live.dart';
 import 'package:PiliPlus/http/loading_state.dart';
+import 'package:PiliPlus/http/user.dart';
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/audio_normalization.dart';
+import 'package:PiliPlus/models/common/image_type.dart';
 import 'package:PiliPlus/models/common/super_resolution_type.dart';
 import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/models/common/video/video_decode_type.dart';
@@ -38,6 +41,7 @@ import 'package:PiliPlus/pages/video/widgets/player_info_panel.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/fullscreen_layout.dart';
+import 'package:PiliPlus/plugin/pl_player/models/fullscreen_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/widgets/fullscreen_layout_editor.dart';
 import 'package:PiliPlus/services/shutdown_timer_service.dart'
@@ -46,6 +50,8 @@ import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
 import 'package:PiliPlus/utils/extension/num_ext.dart';
+import 'package:PiliPlus/utils/feed_back.dart';
+import 'package:PiliPlus/utils/global_data.dart';
 import 'package:PiliPlus/utils/image_utils.dart';
 import 'package:PiliPlus/utils/ios/pip_helper.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
@@ -509,6 +515,301 @@ class HeaderControlState extends State<HeaderControl>
     if (layout?.shows(PlayerLayoutControl.dmCount) ?? false) {
       videoDetailCtr.ensureDmCount();
     }
+  }
+
+  /// 作者行只服务 UGC 全屏：番剧 / 直播 / 本地文件整行不出现，也不做任何提示。
+  bool get _showAuthorRow =>
+      isFullScreen &&
+      !isFileSource &&
+      videoDetailCtr.isUgc &&
+      introController.videoDetail.value.owner?.mid != null;
+
+  UgcIntroController? get _ugcIntro {
+    final intro = introController;
+    return intro is UgcIntroController ? intro : null;
+  }
+
+  /// 本次会话内已关注成功的 mid。
+  /// 联合投稿时 [UgcIntroController.queryFollowStatus] 会因 staff 非空直接 return，
+  /// followStatus.attribute 永远是 null，只能靠这里记住结果，否则按钮点完不消失。
+  final Rx<int?> _followedMid = Rx<int?>(null);
+
+  /// 作者行自查到的关注状态（0 = 未关注，非 0 = 已关注）。
+  /// 只用于兜住 [UgcIntroController.queryFollowStatus] 覆盖不到的场景（联合投稿），
+  /// 拿到后与 `followStatus.attribute` 取或，不会覆盖简介区的既有结果。
+  /// [_authorRelationOwner] 记住这份状态属于哪个 UP，换视频后旧结果自动失效。
+  final Rx<int?> _authorRelation = Rx<int?>(null);
+  final Rx<int?> _authorRelationOwner = Rx<int?>(null);
+
+  /// 已经为哪个 mid 发起过自查，避免每帧重建都重复请求。普通字段，不参与重建。
+  int? _authorRelationMid;
+
+  /// 自查失败后的冷却截止时刻。
+  /// 失败时不能把 [_authorRelationMid] 永久占住 —— 那会让一次瞬时网络错误
+  /// 把已关注的 UP 一直显示成「＋关注」，用户点下去还会对已关注账号再发一次关注请求。
+  /// 也不能「失败即清空」：那样每次重建都会重打接口。改成失败后 30s 冷却。
+  DateTime? _authorRelationRetryAt;
+
+  /// 关注请求是否在飞行中，防止连点重复提交。
+  bool _following = false;
+
+  void _ensureAuthorRelation(int mid) {
+    if (_authorRelationMid == mid) return;
+    if (_authorRelationRetryAt?.isAfter(DateTime.now()) ?? false) return;
+    if (!Accounts.main.isLogin) return;
+    _authorRelationMid = mid;
+    UserHttp.userRelation(mid).then((res) {
+      if (!mounted) return;
+      // 请求回来时可能已经换了视频，丢弃过期结果。
+      if (_authorRelationMid != mid) return;
+      if (res case Success(:final response)) {
+        _authorRelation.value = response.special == 1
+            ? -10
+            : response.attribute ?? 0;
+        _authorRelationOwner.value = mid;
+        return;
+      }
+      // 失败：放开占位并进入冷却，让后续重建还有重试机会。
+      _authorRelationMid = null;
+      _authorRelationRetryAt = DateTime.now().add(const Duration(seconds: 30));
+      // 冷却结束时主动重建一次，否则要等用户碰巧触发重建才会重试。
+      Timer(const Duration(seconds: 30), () {
+        if (mounted) setState(() {});
+      });
+    });
+  }
+
+  /// 跳 UP 主页。
+  ///
+  /// 全屏播放页在 [PlPlayerController.triggerFullScreen] 里把屏幕锁成了横屏
+  /// （进程级的 `SystemChrome.setPreferredOrientations`，不是页面级），而 UP
+  /// 主页是普通竖屏页、自己不碰方向（`lib/pages/member/` 里没有任何方向调用），
+  /// 直接 push 会把横屏锁定带过去，于是主页也是横的。
+  ///
+  /// 方案 A：与简介区头像的跳转完全一致（`feedBack()` → 方向判定 → `Get.toNamed`），
+  /// 只额外做一次「跳前放开、返回后锁回」，全程复用 [PlPlayerController] 已有的
+  /// 方向 API，不新增任何状态字段。
+  ///
+  /// 放开必须用 [PlPlayerController.resetScreenRotation]，它按设备形态区分：
+  /// 平板（`horizontalScreen == true`）→ `fullMode()` 允许四向，主页跟随设备；
+  /// 手机 → `portraitUpMode()` 竖屏。**不能写死 `changeOrientation(isVertical: true)`**，
+  /// 那等于强制竖屏，平板横屏下会把主页强行转成竖屏，返回时再转回横屏，来回抖两次。
+  ///
+  /// [FullScreenMode.none] / [FullScreenMode.gravity] 下播放器本来就不接管方向
+  /// （[PlPlayerController.changeOrientation] 直接返回），这里也一并不动。
+  Future<void> _toMemberPage(int mid) async {
+    // 与简介区头像保持一致：点击给一次轻震动反馈。
+    feedBack();
+    final ctrl = plPlayerController;
+    final mode = ctrl.mode;
+    final manageOrientation =
+        ctrl.isFullScreen.value &&
+        mode != FullScreenMode.none &&
+        mode != FullScreenMode.gravity;
+    final wasVertical = ctrl.isVertical;
+    if (manageOrientation) {
+      // 放开横屏锁：平板恢复四向、手机回竖屏，主页按自己的规矩显示。
+      await ctrl.resetScreenRotation();
+    }
+    try {
+      await Get.toNamed('/member?mid=$mid&from_view_aid=${videoDetailCtr.aid}');
+    } finally {
+      // 返回后按进入全屏时同一套规则锁回（mode / isVertical 全程未变），
+      // 这样回到播放页仍是原来的横屏全屏。期间若已退出全屏，那条路径内部
+      // 已经调过 resetScreenRotation，这里不再抢方向。
+      //
+      // 这里**不能用 `mounted` 兜底**：push 期间 `_VideoPageState.didPushNext`
+      // 会把 `videoDetailController.videoState` 置 false，播放器（连带本 State）
+      // 被整体卸载，等路由返回时这个 State 早已 dispose，`mounted` 恒为 false，
+      // 锁回横屏会被静默跳过 —— 表现为「返回视频后仍是竖屏」。
+      // PlPlayerController 是单例、不随页面卸载，只按它的状态判断即可；
+      // 播放页真的被关掉时 dispose 里会 triggerFullScreen(false) 把 isFullScreen 置 false。
+      //
+      // 用 finally 而不是顺序执行：push 中途抛异常（路由名错、守卫抛错）时
+      // 也不能把屏幕留在「方向已放开」的状态。
+      if (manageOrientation && ctrl.isFullScreen.value) {
+        await ctrl.changeOrientation(isVertical: wasVertical);
+      }
+    }
+  }
+
+  Future<void> _followAuthor(int mid) async {
+    if (!Accounts.main.isLogin) {
+      SmartDialog.showToast('账号未登录');
+      return;
+    }
+    // 连点会并发发多条关注请求，后到的失败会把刚成功的状态 toast 掉。
+    if (_following) return;
+    _following = true;
+    try {
+      final res = await VideoHttp.relationMod(mid: mid, act: 1, reSrc: 11);
+      if (!mounted) return;
+      if (res.isSuccess) {
+        _followedMid.value = mid;
+        final ugc = _ugcIntro;
+        if (ugc != null && !ugc.isClosed) {
+          ugc.followStatus
+            ..value.attribute = 2
+            ..refresh();
+        }
+        SmartDialog.showToast('关注成功');
+      } else {
+        res.toast();
+      }
+    } finally {
+      _following = false;
+    }
+  }
+
+  /// 头像 + 昵称 + 「＋关注」胶囊。
+  /// 注意不能用 [UgcIntroController.actionRelationMod]：它遇到联合投稿（staff 非空）
+  /// 会静默 return，而这里按口径要能关注主 up。
+  Widget _buildAuthorRow({
+    required double leftInset,
+    required bool afterOnlineLine,
+  }) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: leftInset,
+        // 作者行现在与操作栏共用一行（行高由 34 的按钮决定），这里的 top
+        // 只在该行内部把作者行往下推，不再增加整行高度。人数行用
+        // FractionalTranslation 从 PlayerBar 底边往下溢出绘制约 13px，
+        // 所以推 14px 让开它，否则文字会被压住；14 + 20 = 34 正好填满。
+        top: afterOnlineLine ? 14 : 0,
+        right: 10,
+      ),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: Obx(() {
+          final owner = introController.videoDetail.value.owner;
+          final mid = owner?.mid;
+          if (mid == null) return const SizedBox.shrink();
+          final name = remarkedName(mid, owner?.name ?? '');
+          // 关注状态有三个来源，任一为「已关注」就不显示按钮：
+          // 1. 本次会话里刚点过（_followedMid）；
+          // 2. 简介区已经查到的 followStatus（普通 UGC 走这里）；
+          // 3. 本行自查的 userRelation（联合投稿时简介区不查，只能自己查）。
+          // 自查结果只在它属于自己的 UP 时才算数，换视频后自动失效。
+          final ownRelation = _authorRelationOwner.value == mid
+              ? (_authorRelation.value ?? 0)
+              : 0;
+          final followed =
+              _followedMid.value == mid ||
+              ((_ugcIntro?.followStatus.value.attribute ?? 0) != 0) ||
+              ownRelation != 0;
+          // 已关注就不用再查，未关注时才补一次请求（每个 mid 只发一次）。
+          if (!followed) {
+            _ensureAuthorRelation(mid);
+          }
+          // 作者行与操作栏共用 34px 固定行高。全局 TextScaler 由设置里的
+          // 「字体缩放」驱动（lib/main.dart:476），放大后 20px 胶囊 + 20px 头像
+          // 必然竖向溢出。只钳本行（与 floating_navigation_bar 的既有做法一致），
+          // 不动全局缩放。
+          return MediaQuery.withClampedTextScaling(
+            maxScaleFactor: 1.3,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => _toMemberPage(mid),
+                  // 与简介区头像一致：桌面端开启「横向成员页」后支持右键跳转。
+                  // 全屏走不到页内弹层（简介面板被 Offstage），所以右键与左键同一去向。
+                  onSecondaryTap:
+                      PlatformUtils.isDesktop &&
+                          (_ugcIntro?.horizontalMemberPage ?? false)
+                      ? () => _toMemberPage(mid)
+                      : null,
+                  // 头像 + 昵称的命中区同样撑到整行 34。
+                  // 用 widthFactor: 1 让宽度贴合内容 —— 裸 Center/Align 会在
+                  // Row(mainAxisSize.min) 的松约束下横向撑满，把胶囊挤到最右边。
+                  child: SizedBox(
+                    height: btnHeight,
+                    child: Align(
+                      alignment: Alignment.center,
+                      widthFactor: 1,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          NetworkImgLayer(
+                            type: ImageType.avatar,
+                            src: owner?.face,
+                            width: 20,
+                            height: 20,
+                          ),
+                          const SizedBox(width: 6),
+                          // 作者行现在与操作栏共用一行，空间被压缩时让昵称先省略，
+                          // 否则横屏全屏 + 操作栏全开时这一行会横向溢出。
+                          Flexible(
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth: isPortrait ? 100 : 140,
+                              ),
+                              child: Text(
+                                name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                  height: 1.2,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                if (!followed && Accounts.main.isLogin) ...[
+                  const SizedBox(width: 8),
+                  // 视觉胶囊只有 20 高，但点击区撑到整行 34（透明区域不显示），
+                  // 否则 20px 的命中区在横屏全屏下很难点中。
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () => _followAuthor(mid),
+                    child: SizedBox(
+                      height: btnHeight,
+                      child: Align(
+                        alignment: Alignment.center,
+                        widthFactor: 1,
+                        child: Semantics(
+                          button: true,
+                          label: '关注${owner?.name ?? ''}',
+                          child: Container(
+                            height: 20,
+                            alignment: Alignment.center,
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            // 透明底 + 1px 白边，避免在深色渐变顶栏上糊一块粉色。
+                            decoration: BoxDecoration(
+                              color: Colors.transparent,
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.7),
+                                width: 1,
+                              ),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: const Text(
+                              '＋关注',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                height: 1.2,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          );
+        }),
+      ),
+    );
   }
 
   @override
@@ -2513,16 +2814,37 @@ class HeaderControlState extends State<HeaderControl>
             ),
             title: title,
           ),
-          if (showFSActionItem)
-            Row(
-              mainAxisAlignment: .end,
-              crossAxisAlignment: .start,
+          // 作者行与操作栏共用同一行：单独占一行会在「弹幕设置」与「点赞」之间
+          // 多出一条空白带（作者行右侧本来就是空的）。共行后总高仍是操作栏的
+          // btnHeight=34，作者行靠 top 让开人数行的溢出绘制区域。
+          Obx(() {
+            final showAuthor = _showAuthorRow;
+            if (!showAuthor && !showFSActionItem) {
+              return const SizedBox.shrink();
+            }
+            return Row(
               children: [
-                for (final item in layout?.items(PlayerLayoutRegion.actions) ??
-                    actionWidgets.keys)
-                  if (layout?.shows(item) ?? true) actionWidgets[item]!,
+                if (showAuthor)
+                  Expanded(
+                    child: _buildAuthorRow(
+                      // 与 PlayerBar 里 title 的起点对齐：返回按钮 42，
+                      // 横屏全屏还有返回主页 42。
+                      leftInset: isPortrait ? btnWidth : btnWidth * 2,
+                      // 人数行是溢出绘制的、占不到 PlayerBar 的高度，
+                      // 这里补上间距免得压字。
+                      afterOnlineLine: showOnline || showDmCount,
+                    ),
+                  )
+                else
+                  const Spacer(),
+                if (showFSActionItem)
+                  for (final item
+                      in layout?.items(PlayerLayoutRegion.actions) ??
+                          actionWidgets.keys)
+                    if (layout?.shows(item) ?? true) actionWidgets[item]!,
               ],
-            ),
+            );
+          }),
           // 计入人数行的高度，收起顶部控制栏时避免溢出内容残留。
           if (showOnline || showDmCount)
             const Visibility(
