@@ -211,18 +211,33 @@
 
 6. **构建并注入版本号**（不修改 `pubspec.yaml`）：
 
+   ```bash
+   bash lib/scripts/build_pilione.sh
+   ```
+
+   脚本按下面的规则取版本，并自动把产物复制到项目根：
+
+   | 参数 | 取值 | 说明 |
+   | --- | --- | --- |
+   | `versionName` | `CHANGELOG.md` 里最新一条正式版本号（如 `2.6.2`） | **与上游保持一致**，只有合并上游或自己改 CHANGELOG 时才变 |
+   | `versionCode` | 分钟级 Unix 时间戳 | 单调递增，保证新包能覆盖安装 |
+
+   关于页显示为 `versionName+versionCode`（如 `2.6.2+29924029`）。改版本号只需编辑 `CHANGELOG.md` 顶部那条 `## 2.6.2 -[代号] - 日期`，脚本下次构建自动跟随，不用动 `pubspec.yaml`。
+
+   等价的手工命令（`$name` 取自 CHANGELOG）：
+
    ```powershell
    $code = [int]([DateTimeOffset]::Now.ToUnixTimeSeconds() / 60)   # 分钟时间戳，单调唯一
    $ts   = [int][DateTimeOffset]::Now.ToUnixTimeSeconds()
    $hash = (git rev-parse --short HEAD)
 
    flutter build apk --release --target-platform android-arm64 `
-     --build-name=2.2.1 --build-number=$code `
-     --dart-define=pili.code=$code --dart-define=pili.name=2.2.1 `
+     --build-name=$name --build-number=$code `
+     --dart-define=pili.code=$code --dart-define=pili.name=$name `
      --dart-define=pili.hash=$hash --dart-define=pili.time=$ts
    ```
 
-   `--build-number` 会写进 APK 的 `versionCode`，`--dart-define` 让 App 内的「关于」页显示真实版本而不是 `SNAPSHOT+1`。**这三个版本参数必须显式带上**，否则会沿用 `pubspec.yaml` 里的旧版本，打出来的包版本号与上一次相同。
+   `--build-number` 会写进 APK 的 `versionCode`，`--dart-define` 让 App 内的「关于」页显示真实版本而不是 `SNAPSHOT+1`。**这三个版本参数必须显式带上**，否则会沿用 `pubspec.yaml` 里的旧版本（`2.2.0+1`），打出来的包版本号与上一次相同。
 
    产物：`build/app/outputs/flutter-apk/app-release.apk`
 

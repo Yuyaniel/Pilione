@@ -1245,8 +1245,11 @@ class VideoDetailController extends GetxController
   /// [_bgQaRequest] 对应的 cid，用于丢弃切集后过期的结果。
   int? _bgQaRequestCid;
 
-  /// 手动解锁进行中：loading 可穿透，避免重复触发两次切源
+  /// 手动解锁进行中：提示可穿透，避免重复触发两次切源
   bool _unlocking = false;
+
+  /// 「正在解锁」提示的 dialog tag：只关自己，不误伤别的 toast
+  static const String _unlockTipTag = 'highQualityUnlockTip';
 
   /// 数据源代次：切集 / 重载时递增，用于丢弃过期的解锁结果
   int _qualityGen = 0;
@@ -1758,25 +1761,20 @@ class VideoDetailController extends GetxController
       final expectedQa = localTop < quality ? localTop : quality;
       final desc = VideoQuality.fromCode(expectedQa).desc;
       final startedAt = DateTime.now();
-      // 手动点击必须有反馈，用 SDK 自带的 loading（可穿透，画面照常播放）；
+      // 手动点击必须有反馈：底部居中、带转圈的小 pill（不占画面中心）；
       // 兜底 30s：请求最坏 ~10.5s + 一次切源 15s，正常路径由下面的 dismiss 关闭。
-      SmartDialog.showLoading(
-        msg: '正在解锁 $desc…',
-        usePenetrate: true,
-        maskColor: Colors.transparent,
-        displayTime: const Duration(seconds: 30),
-      );
+      unawaited(_showUnlockTip('正在解锁 $desc…'));
       final error = await unlockQuality(quality).catchError(
         (Object e) => '解锁异常：${HighQualityPlayback.friendlyError(e)}',
       );
-      // 请求/切源过快时让 loading 至少停留 350ms，避免一闪而过
+      // 请求/切源过快时让提示至少停留 350ms，避免一闪而过
       const minLoading = Duration(milliseconds: 350);
       final elapsed = DateTime.now().difference(startedAt);
       if (elapsed < minLoading) {
         await Future<void>.delayed(minLoading - elapsed);
       }
-      // 必须指定 loading：默认的 smart 会先关掉最顶层弹窗（可能是别的 toast）
-      await SmartDialog.dismiss(status: SmartStatus.loading);
+      // 只关自己的 pill：默认的 smart 会先关掉最顶层弹窗（可能是别的 toast）
+      await SmartDialog.dismiss(tag: _unlockTipTag);
       if (isClosed) return;
 
       if (error != null) {
@@ -1797,6 +1795,58 @@ class VideoDetailController extends GetxController
     } finally {
       _unlocking = false;
     }
+  }
+
+  /// 「正在解锁」提示：底部居中、带转圈的轻量 pill，与结果 toast 同一落点。
+  /// 走带 tag 的 dialog 而不是 toast，避免被 SmartToastType.onlyRefresh 顶掉，
+  /// 也不会误关其它 toast。
+  Future<void> _showUnlockTip(
+    String msg, {
+    Duration displayTime = const Duration(seconds: 30),
+  }) async {
+    await SmartDialog.dismiss(tag: _unlockTipTag);
+    if (isClosed) return;
+    SmartDialog.show(
+      tag: _unlockTipTag,
+      alignment: Alignment.bottomCenter,
+      displayTime: displayTime,
+      animationType: SmartAnimationType.fade,
+      usePenetrate: true,
+      maskColor: Colors.transparent,
+      builder: (context) => _buildUnlockTip(context, msg),
+    );
+  }
+
+  Widget _buildUnlockTip(BuildContext context, String msg) {
+    final colorScheme = ColorScheme.of(context);
+    return Container(
+      margin: const EdgeInsets.fromLTRB(30, 0, 30, 50),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: colorScheme.surfaceContainerHigh.withValues(alpha: 0.92),
+        borderRadius: const BorderRadius.all(Radius.circular(20)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 8,
+        children: [
+          SizedBox(
+            width: 14,
+            height: 14,
+            child: CircularProgressIndicator(
+              strokeWidth: 2,
+              valueColor: AlwaysStoppedAnimation(colorScheme.primary),
+            ),
+          ),
+          Flexible(
+            child: Text(
+              msg,
+              style: TextStyle(color: colorScheme.onSurface, fontSize: 13),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Volume? volume;
@@ -2530,6 +2580,7 @@ class VideoDetailController extends GetxController
   @override
   void onClose() {
     cancelBackgroundHighQuality();
+    unawaited(SmartDialog.dismiss(tag: _unlockTipTag));
     plPlayerController.onNeedsPlayerInit = null;
     if (isEnteringPip) {
       // 正在进入小窗，保留资源

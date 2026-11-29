@@ -47,6 +47,7 @@ class DynamicsDataModel {
   static bool removeBlockedDyn = Pref.removeBlockedDyn;
   static bool removeOnlyFansVideoDyn = Pref.removeOnlyFansVideoDyn;
   static bool removeDynVideoDyn = Pref.removeDynVideoDyn;
+  static bool removeSelfForwardDyn = Pref.removeSelfForwardDyn;
   static Set<int> dynamicsBlockedMids = Pref.dynamicsBlockedMids;
 
   DynamicsDataModel.fromJson(
@@ -87,6 +88,9 @@ class DynamicsDataModel {
           continue;
         }
         if (filterDynVideo && item.hasDynVideoBadge) {
+          continue;
+        }
+        if (removeSelfForwardDyn && item.isSelfForward) {
           continue;
         }
         if (antiGoodsDyn &&
@@ -240,6 +244,17 @@ class DynamicItemModel {
 
   bool get hasDynVideoBadge =>
       modules.moduleDynamic?.major?.archive?.badge?.text == '动态视频';
+
+  /// 作者转发自己发布的动态（转发者 mid 与被转发内容作者 mid 相同）。
+  /// 典型场景：先发投稿视频，过几天再转发这条视频，容易被误认为新作品。
+  bool get isSelfForward {
+    if (type != 'DYNAMIC_TYPE_FORWARD') return false;
+    final orig = this.orig;
+    if (orig == null) return false;
+    final authorMid = modules.moduleAuthor?.mid;
+    final origMid = orig.modules.moduleAuthor?.mid;
+    return authorMid != null && authorMid == origMid;
+  }
 }
 
 class Fallback {

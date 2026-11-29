@@ -157,6 +157,16 @@ List<SettingsModel> get dynamicsSettings => [
       DynamicsDataModel.removeDynVideoDyn = value;
     },
   ),
+  SwitchModel(
+    title: '屏蔽作者转发自己的动态',
+    subtitle: '过滤作者转发自己发布的动态（如先发视频再转发），关注流与 UP 主空间均生效',
+    leading: const Icon(Icons.repeat_rounded),
+    setKey: SettingBoxKey.removeSelfForwardDyn,
+    defaultVal: false,
+    onChanged: (value) {
+      DynamicsDataModel.removeSelfForwardDyn = value;
+    },
+  ),
 ];
 
 void _showDynDialog(BuildContext context) {

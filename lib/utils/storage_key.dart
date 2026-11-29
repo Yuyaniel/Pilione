@@ -174,6 +174,7 @@ abstract final class SettingBoxKey {
       removeBlockedDyn = 'removeBlockedDyn',
       removeOnlyFansVideoDyn = 'removeOnlyFansVideoDyn',
       removeDynVideoDyn = 'removeDynVideoDyn',
+      removeSelfForwardDyn = 'removeSelfForwardDyn',
       antiGoodsReply = 'antiGoodsReply',
       replyMinLevel = 'replyMinLevel',
       keepUpOwnerReply = 'keepUpOwnerReply',
