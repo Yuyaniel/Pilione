@@ -428,22 +428,54 @@ Future<void> _showParseDelayDialog(
   BuildContext context,
   VoidCallback setState,
 ) async {
-  final res = await showDialog<double>(
+  var value = '${Pref.highQualityPlaybackDelaySeconds}';
+  final res = await showDialog<int>(
     context: context,
-    builder: (context) => SliderDialog(
+    builder: (context) => AlertDialog(
       title: const Text('解析前停留时间'),
-      min: 0,
-      max: 120,
-      divisions: 40,
-      precise: 0,
-      value: Pref.highQualityPlaybackDelaySeconds.toDouble(),
-      suffix: ' 秒',
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextFormField(
+            initialValue: value,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            decoration: const InputDecoration(hintText: '秒'),
+            onChanged: (v) => value = v,
+          ),
+          const SizedBox(height: 12),
+          const Text(
+            '停留满这么多秒才开始后台解析，允许 0~120 秒，0 = 不延迟（立即解析）。'
+            '全屏与半屏都要等满这个时间，进全屏不会跳过等待。',
+            style: TextStyle(fontSize: 12),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        TextButton(
+          onPressed: () {
+            final seconds = int.tryParse(value.trim());
+            if (seconds == null || seconds < 0 || seconds > 120) {
+              SmartDialog.showToast('请输入 0~120 之间的秒数');
+              return;
+            }
+            Navigator.pop(context, seconds);
+          },
+          child: const Text('确定'),
+        ),
+      ],
     ),
   );
   if (res != null) {
     await GStorage.setting.put(
       SettingBoxKey.highQualityPlaybackDelaySeconds,
-      res.toInt(),
+      res,
     );
     setState();
   }

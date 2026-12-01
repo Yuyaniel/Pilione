@@ -304,9 +304,12 @@ abstract final class HighQualityPlayback {
     String? bvid,
     required int cid,
     int? localDurationMs,
+    /// 覆盖「目标画质」：离线缓存按用户在下载面板选的档位取流
+    int? qnOverride,
   }) async {
     final server = Pref.highQualityPlaybackServer.trim();
     final account = Accounts.video;
+    final targetQn = qnOverride ?? Pref.highQualityPlaybackQuality;
     if (server.isEmpty || !account.isLogin) {
       lastStatus = '未启用：服务地址为空或视频账号未登录';
       return null;
@@ -325,7 +328,7 @@ abstract final class HighQualityPlayback {
         'cid': cid,
         // 服务端说明要求 url.query 含 fn（视频流格式，1 = mp4）
         'fn': 1,
-        'qn': Pref.highQualityPlaybackQuality,
+        'qn': targetQn,
         'fnver': 0,
         'fnval': 4048,
         'fourk': 1,
@@ -403,10 +406,9 @@ abstract final class HighQualityPlayback {
       }
 
       // 「目标画质」是上限：裁掉高于上限的流
-      trimToQualityCap(playUrl, Pref.highQualityPlaybackQuality);
+      trimToQualityCap(playUrl, targetQn);
       if (playUrl.dash?.video?.isNotEmpty != true) {
-        lastStatus =
-            '失败：上限画质 ${_qualityDesc(Pref.highQualityPlaybackQuality)} 低于可用档位';
+        lastStatus = '失败：上限画质 ${_qualityDesc(targetQn)} 低于可用档位';
         return null;
       }
 

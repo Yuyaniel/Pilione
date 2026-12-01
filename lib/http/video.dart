@@ -267,9 +267,12 @@ abstract final class VideoHttp {
     String? language,
     bool voiceBalance = false,
     bool fallback = false,
+    /// 本次请求强制走远端解析（离线缓存用），不受冷却限制，只要求已配置
+    bool forceHighQuality = false,
   }) async {
     // 起播加速：playurl 短时缓存，命中就直接复用（一次消费）
-    final cacheKey = Pref.enablePlayUrlCache
+    // 强制走远端解析（离线缓存）时绕过缓存，否则会命中刚缓存下来的官方低画质流
+    final cacheKey = (Pref.enablePlayUrlCache && !forceHighQuality)
         ? PlayUrlCache.key(
             cid: cid,
             avid: avid,
@@ -332,14 +335,17 @@ abstract final class VideoHttp {
     // 起播永远先用官方流：只有用户手动点过「解锁高画质」才在这里走远端。
     // 开源的「全屏后开始解析并切换」由 VideoDetailController 在首帧稳定后另行触发，
     // 不占用起播路径（见 _scheduleBackgroundHighQuality）。
-    if (videoType == .ugc &&
-        HighQualityPlayback.enabled &&
-        HighQualityPlayback.isUnlocked(cid)) {
+    // 离线缓存（forceHighQuality）是一次性主动操作，不看冷却，只要求已配置。
+    final useHighQuality = forceHighQuality
+        ? HighQualityPlayback.configured
+        : HighQualityPlayback.enabled && HighQualityPlayback.isUnlocked(cid);
+    if (videoType == .ugc && useHighQuality) {
       final remote = await HighQualityPlayback.request(
         avid: avid,
         bvid: bvid,
         cid: cid,
         localDurationMs: duration,
+        qnOverride: forceHighQuality ? qn : null,
       );
       if (remote != null) {
         if (cacheKey != null) PlayUrlCache.put(cacheKey, remote);

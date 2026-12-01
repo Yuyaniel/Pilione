@@ -9,6 +9,7 @@ import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/download/bili_download_media_file_info.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
 import 'package:PiliPlus/utils/accounts.dart';
+import 'package:PiliPlus/utils/high_quality_playback.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:collection/collection.dart';
@@ -17,6 +18,21 @@ abstract final class DownloadHttp {
   static const String referer = "https://www.bilibili.com/";
   static const String userAgent = "Bilibili Freedoooooom/MarkII";
 
+  /// 取返回流里实际能拿到的最高档位；失败或无流时返回 0。
+  ///
+  /// 官方接口在权限不足时会静默降档（例如非大会员请求 116 只给 80），
+  /// 必须自己比对，否则会把降档后的流当成目标画质存下来。
+  static int _bestQuality(LoadingState<PlayUrlModel> res) {
+    if (res case Success(:final response)) {
+      final videos = response.dash?.video;
+      if (videos != null && videos.isNotEmpty) {
+        return videos.map((item) => item.id).reduce((a, b) => a > b ? a : b);
+      }
+      return response.quality ?? 0;
+    }
+    return 0;
+  }
+
   static Future<DownloadVideoUrlResult> getVideoUrl({
     required BiliDownloadEntryInfo entry,
     SourceInfo? source,
@@ -24,20 +40,41 @@ abstract final class DownloadHttp {
     EpInfo? ep,
   }) async {
     final isLogin = Accounts.get(AccountType.video).isLogin;
-    final res = await VideoHttp.videoUrl(
-      avid: entry.avid,
-      bvid: entry.bvid,
-      cid: entry.cid,
-      seasonId: entry.seasonId,
-      epid: ep?.episodeId,
-      qn: entry.preferedVideoQuality,
-      tryLook: !isLogin && Pref.p1080,
-      videoType: switch (ep?.from) {
-        'pugv' => VideoType.pugv,
-        != null when isLogin => VideoType.pgc,
-        _ => VideoType.ugc,
-      },
-    );
+    final videoType = switch (ep?.from) {
+      'pugv' => VideoType.pugv,
+      != null when isLogin => VideoType.pgc,
+      _ => VideoType.ugc,
+    };
+
+    Future<LoadingState<PlayUrlModel>> fetch({bool forceHighQuality = false}) {
+      return VideoHttp.videoUrl(
+        avid: entry.avid,
+        bvid: entry.bvid,
+        cid: entry.cid,
+        seasonId: entry.seasonId,
+        epid: ep?.episodeId,
+        qn: entry.preferedVideoQuality,
+        // 本地时长（毫秒），供远端解析识别「试看片段」
+        duration: entry.totalTimeMilli > 0 ? entry.totalTimeMilli : null,
+        tryLook: !isLogin && Pref.p1080,
+        forceHighQuality: forceHighQuality,
+        videoType: videoType,
+      );
+    }
+
+    var res = await fetch();
+
+    // 官方流拿不到用户选的档位时（非大会员 / 大会员也够不到的 8K、HDR 等），
+    // 若配置了解析服务，再走一次远端解析。只在真的不够时才请求，不白扣次数。
+    final target = entry.preferedVideoQuality;
+    if (_bestQuality(res) < target &&
+        videoType == VideoType.ugc &&
+        HighQualityPlayback.configured) {
+      final remote = await fetch(forceHighQuality: true);
+      if (_bestQuality(remote) > _bestQuality(res)) {
+        res = remote;
+      }
+    }
     if (res case Success(:final response)) {
       final dash = response.dash;
 
