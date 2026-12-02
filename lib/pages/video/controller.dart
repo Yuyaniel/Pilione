@@ -16,7 +16,6 @@ import 'package:PiliPlus/grpc/dm.dart';
 import 'package:PiliPlus/http/browser_ua.dart';
 import 'package:PiliPlus/http/fav.dart';
 import 'package:PiliPlus/http/init.dart';
-import 'package:PiliPlus/utils/cdn_picker.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/user.dart';
 import 'package:PiliPlus/http/video.dart';
@@ -1007,7 +1006,7 @@ class VideoDetailController extends GetxController
       ..buffered.value = 0;
 
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
-    videoUrl = CdnPicker.pick(firstVideo.playUrls);
+    videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
     /// 根据currentAudioQa 重新设置audioUrl
     if (currentAudioQa != null) {
@@ -1015,7 +1014,7 @@ class VideoDetailController extends GetxController
         (i) => i.id == currentAudioQa!.code,
         orElse: () => data.dash!.audio!.first,
       );
-      audioUrl = CdnPicker.pick(firstAudio.playUrls, isAudio: true);
+      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
     }
 
     playerInit();
@@ -1259,40 +1258,6 @@ class VideoDetailController extends GetxController
 
   /// 数据源代次：切集 / 重载时递增，用于丢弃过期的解锁结果
   int _qualityGen = 0;
-
-  /// 已探过速的 cid，同一视频不重复探
-  int? _cdnProbedCid;
-
-  /// 首帧等待定时器，起播/切集时重置
-  Timer? _cdnProbeWait;
-
-  /// 首帧后 1 秒后台测一次候选 CDN 主机的 RTT，结果由 [CdnPicker] 记住。
-  /// 避开起播带宽；只在 B 站下发的候选地址里挑。
-  void _scheduleCdnProbe() {
-    _cdnProbeWait?.cancel();
-    _cdnProbeWait = null;
-    if (!Pref.enableCdnMemory) return;
-    final currentCid = cid.value;
-    if (_cdnProbedCid == currentCid) return;
-    _cdnProbedCid = currentCid;
-    final urls = firstVideo.playUrls;
-    if (urls.length < 2) return;
-    var waited = 0;
-    // 等首帧（position 前进）再延 1 秒，最多等 15 秒；等不到也测
-    _cdnProbeWait = Timer.periodic(const Duration(milliseconds: 300), (timer) {
-      waited += 300;
-      final started = plPlayerController.positionInMilliseconds > 0;
-      if (!started && waited < 15000) return;
-      timer.cancel();
-      _cdnProbeWait = null;
-      unawaited(
-        Future<void>.delayed(const Duration(seconds: 1), () {
-          if (isClosed || cid.value != currentCid) return;
-          CdnPicker.probe(urls);
-        }),
-      );
-    });
-  }
 
   /// 起播后登记一次自动切换资格。
   ///
@@ -1760,7 +1725,7 @@ class VideoDetailController extends GetxController
       milliseconds: plPlayerController.positionInMilliseconds,
     );
     firstVideo = findVideoByQa(quality, setCodecs: true);
-    videoUrl = CdnPicker.pick(firstVideo.playUrls);
+    videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
   }
 
   /// 解锁高画质的统一 UI 出口：loading → [unlockQuality] → 剩余解析次数提示。
@@ -2011,7 +1976,7 @@ class VideoDetailController extends GetxController
             }
             videoUrl = sb.toString();
           } else {
-            videoUrl = CdnPicker.pick(durl.single.playUrls);
+            videoUrl = VideoUtils.getCdnUrl(durl.single.playUrls);
           }
 
           audioUrl = '';
@@ -2070,7 +2035,7 @@ class VideoDetailController extends GetxController
       currentDecodeFormats = targetDecode;
       currentVideoQa.value = VideoQuality.fromCode(targetQuality);
       _setVideoHeight();
-      videoUrl = CdnPicker.pick(firstVideo.playUrls);
+      videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
       AudioItem? firstAudio;
       final audioList = dash.audio;
@@ -2079,7 +2044,7 @@ class VideoDetailController extends GetxController
           audioList,
           plPlayerController.cacheAudioQa,
         );
-        audioUrl = CdnPicker.pick(firstAudio.playUrls, isAudio: true);
+        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
         audioUrl = '';
@@ -2088,8 +2053,6 @@ class VideoDetailController extends GetxController
         await initPlayerIfNeeded(autoFullScreenFlag);
         // 首帧稳定后再在后台升画质，不阻塞起播
         _scheduleBackgroundHighQuality();
-        // 起播 5 秒后后台探速，结果供下次取流优先使用
-        _scheduleCdnProbe();
       } else {
         // 从 PiP 返回时，播放器已在运行，但需要重新初始化 SponsorBlock 的跳过监听器
         if (plPlayerController.enableSponsorBlock && segmentList.isNotEmpty) {
@@ -2613,8 +2576,6 @@ class VideoDetailController extends GetxController
       plPlayerController.pause();
     }
     cancelBlockListener();
-    _cdnProbeWait?.cancel();
-    _cdnProbeWait = null;
     _dmTrendTaskId++;
     cid.close();
     if (isFileSource) {

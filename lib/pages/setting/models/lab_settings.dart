@@ -3,7 +3,6 @@ import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/pages/setting/models/model.dart';
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/slider_dialog.dart';
-import 'package:PiliPlus/utils/cdn_picker.dart';
 import 'package:PiliPlus/utils/high_quality_playback.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
@@ -39,18 +38,6 @@ List<SettingsModel> get labSettings => [
     leading: Icon(Icons.cached_outlined),
     setKey: SettingBoxKey.enablePlayUrlCache,
     defaultVal: true,
-  ),
-  const SwitchModel(
-    title: '起播加速：CDN 择优记忆',
-    subtitle: '默认开启：起播后测一遍候选线路，记住最快的，下次优先用',
-    leading: Icon(Icons.speed_outlined),
-    setKey: SettingBoxKey.enableCdnMemory,
-    defaultVal: true,
-  ),
-  NormalModel(
-    title: '当前优选线路',
-    leading: const Icon(Icons.route_outlined),
-    getSubtitle: () => CdnPicker.statusLabel,
   ),
   NormalModel(
     title: '起播加速：预读等待时间',
