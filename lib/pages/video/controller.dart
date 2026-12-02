@@ -623,6 +623,12 @@ class VideoDetailController extends GetxController
     if (PlatformUtils.isMobile) {
       setupFullScreenQualitySwitch();
     }
+
+    // 进视频页就预热一次：WBI key 与解析服务连接与 cid 无关，
+    // 提前建好后停留时间一到就能直接发 POST，不必再吃冷启动
+    if (HighQualityPlayback.configured) {
+      HighQualityPlayback.warmUp();
+    }
   }
 
   Future<void> getMediaList({
@@ -1257,21 +1263,35 @@ class VideoDetailController extends GetxController
   /// 已探过速的 cid，同一视频不重复探
   int? _cdnProbedCid;
 
-  /// 起播几秒后后台测一次候选 CDN 主机的 RTT，结果由 [CdnPicker] 记住。
+  /// 首帧等待定时器，起播/切集时重置
+  Timer? _cdnProbeWait;
+
+  /// 首帧后 1 秒后台测一次候选 CDN 主机的 RTT，结果由 [CdnPicker] 记住。
   /// 避开起播带宽；只在 B 站下发的候选地址里挑。
   void _scheduleCdnProbe() {
+    _cdnProbeWait?.cancel();
+    _cdnProbeWait = null;
     if (!Pref.enableCdnMemory) return;
     final currentCid = cid.value;
     if (_cdnProbedCid == currentCid) return;
     _cdnProbedCid = currentCid;
     final urls = firstVideo.playUrls;
     if (urls.length < 2) return;
-    unawaited(
-      Future<void>.delayed(const Duration(seconds: 5), () {
-        if (isClosed || cid.value != currentCid) return;
-        CdnPicker.probe(urls);
-      }),
-    );
+    var waited = 0;
+    // 等首帧（position 前进）再延 1 秒，最多等 15 秒；等不到也测
+    _cdnProbeWait = Timer.periodic(const Duration(milliseconds: 300), (timer) {
+      waited += 300;
+      final started = plPlayerController.positionInMilliseconds > 0;
+      if (!started && waited < 15000) return;
+      timer.cancel();
+      _cdnProbeWait = null;
+      unawaited(
+        Future<void>.delayed(const Duration(seconds: 1), () {
+          if (isClosed || cid.value != currentCid) return;
+          CdnPicker.probe(urls);
+        }),
+      );
+    });
   }
 
   /// 起播后登记一次自动切换资格。
@@ -2593,6 +2613,8 @@ class VideoDetailController extends GetxController
       plPlayerController.pause();
     }
     cancelBlockListener();
+    _cdnProbeWait?.cancel();
+    _cdnProbeWait = null;
     _dmTrendTaskId++;
     cid.close();
     if (isFileSource) {

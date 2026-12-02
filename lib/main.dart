@@ -19,6 +19,7 @@ import 'package:PiliPlus/services/logger.dart';
 import 'package:PiliPlus/services/route_stack_observer.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/utils/cache_manager.dart';
+import 'package:PiliPlus/utils/cdn_picker.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/desktop/calc_window_position.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
@@ -287,6 +288,12 @@ Future<void> _bootstrap() async {
   Request();
   Request.setCookie();
   RequestUtils.syncHistoryStatus();
+  // 预热 WBI key 与解析服务连接，把冷启动成本挪到用户还没进视频的时候
+  HighQualityPlayback.warmUp();
+  // 回填上次记住的最快 CDN 主机（依赖 GStorage.setting）
+  CdnPicker.load();
+  // 换网络（Wi-Fi ↔ 流量）后旧的测速结论作废
+  CdnPicker.watchConnectivity();
 
   SmartDialog.config.toast = SmartConfigToast(displayType: .onlyRefresh);
 

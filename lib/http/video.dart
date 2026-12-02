@@ -346,10 +346,18 @@ abstract final class VideoHttp {
         cid: cid,
         localDurationMs: duration,
         qnOverride: forceHighQuality ? qn : null,
+        // 离线缓存不写全局冷却：下载失败不该让接下来 30 秒的播放也解锁不了
+        skipCooldown: forceHighQuality,
       );
       if (remote != null) {
         if (cacheKey != null) PlayUrlCache.put(cacheKey, remote);
         return Success(remote);
+      }
+      // 强制远端解析失败时直接返回失败，不要再打一次官方接口：
+      // 调用方（离线缓存）已经用同样参数请求过官方、确认档位不够，
+      // 重发只会白白多一次往返。
+      if (forceHighQuality) {
+        return Error(HighQualityPlayback.lastStatus ?? '远端解析失败');
       }
     }
 

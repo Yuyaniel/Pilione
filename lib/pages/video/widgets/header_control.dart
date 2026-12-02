@@ -553,6 +553,10 @@ class HeaderControlState extends State<HeaderControl>
   /// 关注请求是否在飞行中，防止连点重复提交。
   bool _following = false;
 
+  /// 自查失败后的冷却结束定时器。必须持有引用，否则 dispose 时取消不掉，
+  /// 页面销毁后仍会 fire（`mounted` 能拦住 setState，但属于泄漏）。
+  Timer? _relationRetryTimer;
+
   void _ensureAuthorRelation(int mid) {
     if (_authorRelationMid == mid) return;
     if (_authorRelationRetryAt?.isAfter(DateTime.now()) ?? false) return;
@@ -573,7 +577,9 @@ class HeaderControlState extends State<HeaderControl>
       _authorRelationMid = null;
       _authorRelationRetryAt = DateTime.now().add(const Duration(seconds: 30));
       // 冷却结束时主动重建一次，否则要等用户碰巧触发重建才会重试。
-      Timer(const Duration(seconds: 30), () {
+      _relationRetryTimer?.cancel();
+      _relationRetryTimer = Timer(const Duration(seconds: 30), () {
+        _relationRetryTimer = null;
         if (mounted) setState(() {});
       });
     });
@@ -607,11 +613,14 @@ class HeaderControlState extends State<HeaderControl>
         mode != FullScreenMode.none &&
         mode != FullScreenMode.gravity;
     final wasVertical = ctrl.isVertical;
-    if (manageOrientation) {
-      // 放开横屏锁：平板恢复四向、手机回竖屏，主页按自己的规矩显示。
-      await ctrl.resetScreenRotation();
-    }
     try {
+      if (manageOrientation) {
+        // 放开横屏锁：平板恢复四向、手机回竖屏，主页按自己的规矩显示。
+        // 必须放在 try 内 —— 它抛异常时方向已经放开，若在 try 外则下面的
+        // finally 不会执行，屏幕会停在「方向已放开、但 isFullScreen 仍为 true」
+        // 的失控状态。
+        await ctrl.resetScreenRotation();
+      }
       await Get.toNamed('/member?mid=$mid&from_view_aid=${videoDetailCtr.aid}');
     } finally {
       // 返回后按进入全屏时同一套规则锁回（mode / isVertical 全程未变），
@@ -698,8 +707,13 @@ class HeaderControlState extends State<HeaderControl>
               ((_ugcIntro?.followStatus.value.attribute ?? 0) != 0) ||
               ownRelation != 0;
           // 已关注就不用再查，未关注时才补一次请求（每个 mid 只发一次）。
+          // 不能直接在 build 回调里发请求（build 内无副作用），推迟到本帧结束后；
+          // _ensureAuthorRelation 内部有 mid 占位与 30s 冷却，重复调度无副作用。
           if (!followed) {
-            _ensureAuthorRelation(mid);
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              _ensureAuthorRelation(mid);
+            });
           }
           // 作者行与操作栏共用 34px 固定行高。全局 TextScaler 由设置里的
           // 「字体缩放」驱动（lib/main.dart:476），放大后 20px 胶囊 + 20px 头像
@@ -766,17 +780,20 @@ class HeaderControlState extends State<HeaderControl>
                   const SizedBox(width: 8),
                   // 视觉胶囊只有 20 高，但点击区撑到整行 34（透明区域不显示），
                   // 否则 20px 的命中区在横屏全屏下很难点中。
-                  GestureDetector(
-                    behavior: HitTestBehavior.opaque,
+                  // Semantics 放在 GestureDetector **外面**并带上 onTap：
+                  // 语义节点必须自己绑定动作，否则屏幕阅读器不认为它可点击。
+                  Semantics(
+                    button: true,
+                    label: '关注${owner?.name ?? ''}',
                     onTap: () => _followAuthor(mid),
-                    child: SizedBox(
-                      height: btnHeight,
-                      child: Align(
-                        alignment: Alignment.center,
-                        widthFactor: 1,
-                        child: Semantics(
-                          button: true,
-                          label: '关注${owner?.name ?? ''}',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => _followAuthor(mid),
+                      child: SizedBox(
+                        height: btnHeight,
+                        child: Align(
+                          alignment: Alignment.center,
+                          widthFactor: 1,
                           child: Container(
                             height: 20,
                             alignment: Alignment.center,
@@ -814,6 +831,8 @@ class HeaderControlState extends State<HeaderControl>
 
   @override
   void dispose() {
+    _relationRetryTimer?.cancel();
+    _relationRetryTimer = null;
     if (!introController.isClosed) introController.setFullscreenOnlineTotal(false);
     super.dispose();
   }

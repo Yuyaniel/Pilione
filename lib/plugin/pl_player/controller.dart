@@ -40,6 +40,7 @@ import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
 import 'package:PiliPlus/utils/android/bindings.g.dart';
 import 'package:PiliPlus/utils/asset_utils.dart';
+import 'package:PiliPlus/utils/cdn_picker.dart';
 import 'package:PiliPlus/utils/desktop/window_controller.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
@@ -1759,13 +1760,37 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     return false;
   }
 
-  Future<void>? refreshPlayer() {
+  Future<void>? refreshPlayer({String? videoSource}) {
     if (dataSource is FileSource) {
       return null;
     }
     if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
-      var media = ctr.current.last;
-      if (!isLive) media = media.copyWith(start: ctr.state.position);
+      Media media;
+      if (videoSource == null) {
+        media = ctr.current.last;
+        if (!isLive) media = media.copyWith(start: ctr.state.position);
+      } else {
+        // 换线路：URL 是 Media 的构造参数，copyWith 改不了，只能重建
+        final extras = <String, String>{
+          if (isLive) ...liveBuffer else ...buffer,
+        };
+        var video = videoSource;
+        if (dataSource.audioSource case final audio? when (audio.isNotEmpty)) {
+          if (onlyPlayAudio.value) {
+            video = audio;
+          } else {
+            video =
+                'edl://!no_chapters;%${video.length}%$video;'
+                '!new_stream;!no_chapters;%${audio.length}%$audio';
+          }
+        }
+        audioFilterExtras(null, map: extras);
+        media = Media(
+          video,
+          start: isLive ? null : ctr.state.position,
+          extras: extras.isEmpty ? null : extras,
+        );
+      }
       return ctr.open(media, play: true).whenComplete(() {
         applyVideoPictureParameters(ctr);
         applyAudioNormalization(ctr);
@@ -1953,6 +1978,22 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               // }
               if (isBuffering.value && buffered.value == 0) {
                 final customHost = VideoUtils.customCDNUrl;
+                final current = dataSource;
+                final nextSource = current is NetworkSource
+                    ? CdnPicker.demote(current.videoSource)
+                    : null;
+                if (nextSource != null) {
+                  dataSource = NetworkSource(
+                    videoSource: nextSource,
+                    audioSource: current.audioSource,
+                  );
+                  SmartDialog.showToast(
+                    '视频链接打开失败，已切换备用线路重试',
+                    displayTime: const Duration(seconds: 2),
+                  );
+                  refreshPlayer(videoSource: nextSource);
+                  return;
+                }
                 SmartDialog.showToast(
                   customHost == null
                       ? '视频链接打开失败，重试中'

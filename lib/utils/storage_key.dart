@@ -36,6 +36,7 @@ abstract final class SettingBoxKey {
       pgcPlayback = 'pgcPlayback',
       enablePlayUrlCache = 'enablePlayUrlCache',
       enableCdnMemory = 'enableCdnMemory',
+      cdnPickCache = 'cdnPickCache',
       playerPrefetchWaitMs = 'playerPrefetchWaitMs',
       hideDynamicsTabs = 'hideDynamicsTabs',
       hideDynamicsChargeVideo = 'hideDynamicsChargeVideo',

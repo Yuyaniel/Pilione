@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 
@@ -13,6 +14,7 @@ import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/wbi_sign.dart';
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 import 'package:get/get.dart' show RxInt;
 
 /// 高画质播放：
@@ -62,6 +64,20 @@ abstract final class HighQualityPlayback {
 
   /// 最近一次结果摘要
   static String? lastStatus;
+
+  /// 最近一次解析的分段耗时（毫秒），用于判断瓶颈在签名、网络还是服务端
+  static int? lastSignMs;
+  static int? lastPostMs;
+  static int? lastTotalMs;
+
+  /// 分段耗时文案；没有记录时返回 null
+  static String? get timingLabel {
+    final total = lastTotalMs;
+    if (total == null) return null;
+    final sign = lastSignMs;
+    final post = lastPostMs;
+    return '签名 ${sign ?? '-'}ms · 请求 ${post ?? '-'}ms · 总计 ${total}ms';
+  }
 
   /// 今日剩余解析次数 = 100 - 服务端 today；-1 表示尚未获取
   static final RxInt remaining = RxInt(-1);
@@ -118,6 +134,9 @@ abstract final class HighQualityPlayback {
     lastRequest = null;
     lastResponse = null;
     lastStatus = null;
+    lastSignMs = null;
+    lastPostMs = null;
+    lastTotalMs = null;
     remaining.value = -1;
     _quotaMid = null;
     _quotaFuture = null;
@@ -127,6 +146,9 @@ abstract final class HighQualityPlayback {
     _recordGen = 0;
     injectedDio = null;
     _dio = null;
+    _lastWarmAt = null;
+    _httpClient?.close(force: true);
+    _httpClient = null;
   }
 
   /// 该 cid 是否已被手动解锁
@@ -229,6 +251,11 @@ abstract final class HighQualityPlayback {
   }
 
   static Dio? _dio;
+  static HttpClient? _httpClient;
+
+  /// 上次预热时间：进视频页会调 [warmUp]，一分钟内不重复发请求
+  static DateTime? _lastWarmAt;
+  static const Duration _warmGap = Duration(seconds: 60);
 
   static Dio get _client {
     final injected = injectedDio;
@@ -248,7 +275,47 @@ abstract final class HighQualityPlayback {
           'referer': 'https://www.bilibili.com/',
         },
       ),
+    )..httpClientAdapter = IOHttpClientAdapter(createHttpClient: _newHttpClient);
+  }
+
+  /// 复用同一个 [HttpClient]，让 [warmUp] 预建的空闲连接能被后续 POST 直接用上
+  static HttpClient _newHttpClient() =>
+      _httpClient ??= HttpClient()
+        // 与主请求池保持一致：解析是低频操作，30s 足够覆盖「进视频→停留满」的间隔
+        ..idleTimeout = const Duration(seconds: 30);
+
+  /// 预热：把「WBI key 拉取」与「解析服务的 TCP 连接」提前到用户还没触发解析时做完。
+  ///
+  /// 首次解析的耗时里有一块是冷启动成本：跨天/新装时 [WbiSign.getWbiKeys] 要等一次
+  /// `GET /x/web-interface/nav`（最长 5s 超时），首次连服务地址还要 DNS + TCP 握手。
+  /// 这两件事都不依赖 cid，可以提前做，失败也无所谓（真正请求时会再走一遍）。
+  static void warmUp() {
+    final now = DateTime.now();
+    final last = _lastWarmAt;
+    if (last != null && now.difference(last) < _warmGap) return;
+    _lastWarmAt = now;
+    // FutureOr → Future，统一吞掉异常；失败后 getWbiKeys 自身有 60s 冷却，不会打风暴
+    unawaited(
+      Future<Object?>.sync(WbiSign.getWbiKeys).catchError((_) => ''),
     );
+    final server = Pref.highQualityPlaybackServer.trim();
+    if (server.isEmpty || !isValidServer(server)) return;
+    unawaited(_warmConnection(server));
+  }
+
+  static Future<void> _warmConnection(String server) async {
+    try {
+      final client = _newHttpClient();
+      final req = await client
+          .getUrl(Uri.parse(server))
+          .timeout(const Duration(seconds: 2));
+      req.headers.set(HttpHeaders.userAgentHeader, desktopUa);
+      final res = await req.close().timeout(const Duration(seconds: 2));
+      // 必须把响应体读完，连接才会回到空闲池；状态码无关紧要
+      await res.drain<void>().timeout(const Duration(seconds: 2));
+    } catch (_) {
+      // 预热失败不影响主流程，真正解析时会自己建连接
+    }
   }
 
   /// 进程重启后回填最近一次请求/响应（只在内存为空时读一次缓存）
@@ -306,6 +373,12 @@ abstract final class HighQualityPlayback {
     int? localDurationMs,
     /// 覆盖「目标画质」：离线缓存按用户在下载面板选的档位取流
     int? qnOverride,
+    /// 失败时不写入全局冷却。
+    ///
+    /// 冷却原本服务起播路径（让偶发抖动快速自愈，但也别在坏掉时反复拖慢起播）。
+    /// 离线缓存是一次性主动操作，失败了也不该连坐播放页：否则下载时解析服务
+    /// 挂一次，接下来 30 秒内正常看视频也解锁不了高画质。
+    bool skipCooldown = false,
   }) async {
     final server = Pref.highQualityPlaybackServer.trim();
     final account = Accounts.video;
@@ -320,6 +393,11 @@ abstract final class HighQualityPlayback {
     }
     // 快照代次：本次请求期间若用户点了「清除记录」，落盘会被丢弃
     final gen = _recordGen;
+
+    final stopwatch = Stopwatch()..start();
+    lastSignMs = null;
+    lastPostMs = null;
+    lastTotalMs = null;
 
     try {
       final params = await WbiSign.makSign({
@@ -351,6 +429,7 @@ abstract final class HighQualityPlayback {
       final url = Uri.https('api.bilibili.com', Api.ugcUrl, {
         for (final entry in params.entries) entry.key: '${entry.value}',
       }).toString();
+      lastSignMs = stopwatch.elapsedMilliseconds;
 
       final userInfo = Pref.userInfoCache;
       final cookie = _currentCookie(account);
@@ -373,6 +452,9 @@ abstract final class HighQualityPlayback {
       unawaited(_persistRecord(_cacheKeyRequest, lastRequest!, gen: gen));
 
       final res = await _client.post<dynamic>(endpoint(server), data: payload);
+      final totalMs = stopwatch.elapsedMilliseconds;
+      lastTotalMs = totalMs;
+      lastPostMs = totalMs - (lastSignMs ?? 0);
 
       final raw = res.data is String
           ? res.data as String
@@ -383,25 +465,25 @@ abstract final class HighQualityPlayback {
       final body = jsonDecode(raw);
       if (body is! Map) {
         lastStatus = '失败：响应不是 JSON 对象';
-        _enterCooldown();
+        if (!skipCooldown) _enterCooldown();
         return null;
       }
       if (body['code'] != 0) {
         lastStatus = '失败：服务端返回 code=${body['code']}'
             '${body['message'] == null ? '' : '，${body['message']}'}';
-        _enterCooldown();
+        if (!skipCooldown) _enterCooldown();
         return null;
       }
       final data = body['data'];
       if (data is! Map) {
         lastStatus = '失败：响应缺少 data';
-        _enterCooldown();
+        if (!skipCooldown) _enterCooldown();
         return null;
       }
       final playUrl = PlayUrlModel.fromJson(data.cast<String, dynamic>());
       if (playUrl.dash?.video?.isNotEmpty != true) {
         lastStatus = '失败：响应里没有可用视频流（服务端可能判定无需处理）';
-        _enterCooldown();
+        if (!skipCooldown) _enterCooldown();
         return null;
       }
 
@@ -432,8 +514,11 @@ abstract final class HighQualityPlayback {
       unawaited(refreshRemaining());
       return playUrl;
     } catch (e) {
+      final totalMs = stopwatch.elapsedMilliseconds;
+      lastTotalMs = totalMs;
+      lastPostMs = totalMs - (lastSignMs ?? 0);
       lastStatus = '失败：${friendlyError(e)}';
-      _enterCooldown(networkError: _isNetworkError(e));
+      if (!skipCooldown) _enterCooldown(networkError: _isNetworkError(e));
       return null;
     }
   }
@@ -466,6 +551,11 @@ abstract final class HighQualityPlayback {
     // 快照代次：本次请求期间若用户点了「清除记录」，落盘会被丢弃
     final gen = _recordGen;
 
+    final stopwatch = Stopwatch()..start();
+    lastSignMs = null;
+    lastPostMs = null;
+    lastTotalMs = null;
+
     try {
       // 按浏览器真实请求补全参数：playview 必须带 wbi 签名（w_rid/wts），
       // 否则服务端会直接返回 code=2 参数错误。
@@ -488,6 +578,7 @@ abstract final class HighQualityPlayback {
       final url = Uri.https('api.bilibili.com', Api.ogvUrl, {
         for (final entry in query.entries) entry.key: '${entry.value}',
       }).toString();
+      lastSignMs = stopwatch.elapsedMilliseconds;
 
       final userInfo = Pref.userInfoCache;
       final cookie = _currentCookie(account);
@@ -531,6 +622,9 @@ abstract final class HighQualityPlayback {
           rethrow;
         }
       }
+      final totalMs = stopwatch.elapsedMilliseconds;
+      lastTotalMs = totalMs;
+      lastPostMs = totalMs - (lastSignMs ?? 0);
 
       final raw = res.data is String
           ? res.data as String
@@ -589,6 +683,9 @@ abstract final class HighQualityPlayback {
       unawaited(refreshRemaining());
       return playUrl;
     } catch (e) {
+      final totalMs = stopwatch.elapsedMilliseconds;
+      lastTotalMs = totalMs;
+      lastPostMs = totalMs - (lastSignMs ?? 0);
       // 服务端返回 4xx/5xx 时 Dio 会抛异常，这里把响应体记下来便于排查
       if (e is DioException && e.response != null) {
         lastResponse = clipDebug(

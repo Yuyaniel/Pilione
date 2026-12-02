@@ -3,6 +3,7 @@ import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/pages/setting/models/model.dart';
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/slider_dialog.dart';
+import 'package:PiliPlus/utils/cdn_picker.dart';
 import 'package:PiliPlus/utils/high_quality_playback.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
@@ -34,34 +35,33 @@ List<SettingsModel> get labSettings => [
   ),
   const SwitchModel(
     title: '起播加速：playurl 短时缓存',
-    subtitle: '默认开启：同一个视频（同 cid / 画质 / 语言）5 分钟内再次取流直接复用上次结果，'
-        '省掉一次 playurl 往返；每次命中只消费一次，不会把旧地址给到别的页面',
+    subtitle: '默认开启：同一个视频 5 分钟内再打开直接复用地址，省一次请求',
     leading: Icon(Icons.cached_outlined),
     setKey: SettingBoxKey.enablePlayUrlCache,
     defaultVal: true,
   ),
   const SwitchModel(
     title: '起播加速：CDN 择优记忆',
-    subtitle: '默认开启：起播几秒后后台对候选 CDN 主机各测一次延迟，记住最快的那个，'
-        '下次取流（换画质 / 下一集 / 重进）优先用它。只会在 B 站给的候选地址里挑',
+    subtitle: '默认开启：起播后测一遍候选线路，记住最快的，下次优先用',
     leading: Icon(Icons.speed_outlined),
     setKey: SettingBoxKey.enableCdnMemory,
     defaultVal: true,
   ),
   NormalModel(
+    title: '当前优选线路',
+    leading: const Icon(Icons.route_outlined),
+    getSubtitle: () => CdnPicker.statusLabel,
+  ),
+  NormalModel(
     title: '起播加速：预读等待时间',
     leading: const Icon(Icons.timer_outlined),
-    getSubtitle: () => '高画质无缝换流时给播放器后台缓冲新流的时间，'
-        '当前 ${Pref.playerPrefetchWaitMs}ms；可输入 100~5000 毫秒，'
-        '调短变清晰更快，调长切换点更稳',
+    getSubtitle: () => '当前 ${Pref.playerPrefetchWaitMs}ms，可输 100~5000；'
+        '调短切换更快，调长更稳',
     onTap: _showPrefetchWaitDialog,
   ),
   const SwitchModel(
     title: '全屏后开始解析并切换高画质',
-    subtitle: '先用官方通道快速起播，进入全屏后才开始后台解析，缓冲充足后静默切换，切换瞬间画面会短暂停顿；'
-        '失败自动保留原画质。半屏期间既不解析也不换流。'
-        '开启下面「打开视频即解析」后本项置灰、暂不生效（两者是同一套后台换流，只是解析开始得更早；'
-        '关闭下面那项后本项会恢复）',
+    subtitle: '进全屏后才解析、才换流，半屏不动；失败保留原画质',
     leading: Icon(Icons.bolt_outlined),
     setKey: SettingBoxKey.highQualityPlaybackOnStartup,
     defaultVal: false,
@@ -69,9 +69,7 @@ List<SettingsModel> get labSettings => [
   ),
   const SwitchModel(
     title: '打开视频即解析（不等全屏）',
-    subtitle: '开启后点开视频就立即在后台解析高画质，不必先进入全屏，半屏时把流准备好放着；'
-        '但换流仍然只在进入全屏后发生，半屏不会突然重开画面。'
-        '失败保留原画质。本项包含上面「全屏后开始解析并切换」的全部行为，开启后上面那项置灰、暂不单独生效',
+    subtitle: '点开就解析，半屏先把流备好，换流仍只在全屏；已含上一项',
     leading: Icon(Icons.fullscreen_exit_outlined),
     setKey: SettingBoxKey.highQualityPlaybackOnOpen,
     defaultVal: false,
@@ -79,11 +77,8 @@ List<SettingsModel> get labSettings => [
   NormalModel(
     title: '解析前停留时间',
     leading: const Icon(Icons.hourglass_bottom_outlined),
-    getSubtitle: () => '停留满这么多秒才开始后台解析，'
-        '当前 ${Pref.highQualityPlaybackDelaySeconds} 秒；'
-        '误触进来看两眼就退出不会消耗解析次数。'
-        '全屏与半屏都要等满这个时间，进全屏不会跳过等待。'
-        '0 = 不延迟（立即解析）',
+    getSubtitle: () => '当前 ${Pref.highQualityPlaybackDelaySeconds} 秒，从起播开始计时；'
+        '误触退出不扣次数；0 = 立即',
     onTap: _showParseDelayDialog,
   ),
   NormalModel(
@@ -116,7 +111,9 @@ List<SettingsModel> get labSettings => [
     getSubtitle: () {
       final status = HighQualityPlayback.lastStatus ?? '尚未发起请求';
       final left = HighQualityPlayback.cooldownSecondsLeft;
-      return left > 0 ? '$status（冷却剩余 ${left}s）' : status;
+      final timing = HighQualityPlayback.timingLabel;
+      final head = left > 0 ? '$status（冷却剩余 ${left}s）' : status;
+      return timing == null ? head : '$head\n$timing';
     },
   ),
   const NormalModel.split(
@@ -447,8 +444,8 @@ Future<void> _showParseDelayDialog(
           ),
           const SizedBox(height: 12),
           const Text(
-            '停留满这么多秒才开始后台解析，允许 0~120 秒，0 = 不延迟（立即解析）。'
-            '全屏与半屏都要等满这个时间，进全屏不会跳过等待。',
+            '从起播开始计时，停满这么多秒才发起解析；'
+            '全屏与半屏一视同仁，进全屏不会跳过等待。允许 0~120 秒，0 = 立即解析。',
             style: TextStyle(fontSize: 12),
           ),
         ],
